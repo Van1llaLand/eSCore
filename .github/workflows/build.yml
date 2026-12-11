@@ -1,32 +1,92 @@
-name: Build
+name: CI
 
 on:
-  push:
-    branches:
-      - main
-      - master
   pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.changes.outputs.build }}
+    steps:
+      - name: Checkout for change detection
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Detect documentation-only changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          build=true
+          changed_paths="$RUNNER_TEMP/changed-paths"
+          # Build on manual runs, empty diffs, and unavailable base commits.
+          if [[ -n "$BASE_SHA" ]] &&
+             git diff --name-only --no-renames -z "$BASE_SHA" HEAD -- > "$changed_paths" &&
+             [[ -s "$changed_paths" ]]; then
+            build=false
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                README.md|docs/*.md|.github/CONTRIBUTING.md) ;;
+                *) build=true; break ;;
+              esac
+            done < "$changed_paths"
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         java-version: ['21', '26']
-
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: ${{ matrix.java-version }}
-          cache: gradle
 
-      - name: Grant execute permission
-        run: chmod +x gradlew
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
-      - name: Build
-        run: ./gradlew build
+      - name: Build and test
+        run: ./gradlew build --no-daemon --build-cache --parallel
+
+  gate:
+    name: CI gate
+    needs: [changes, build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require a successful build or a documentation-only change
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BUILD_REQUIRED: ${{ needs.changes.outputs.build }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          [[ "$CHANGES_RESULT" == success ]] &&
+            [[ ( "$BUILD_REQUIRED" == true && "$BUILD_RESULT" == success ) ||
+               ( "$BUILD_REQUIRED" == false && "$BUILD_RESULT" == skipped ) ]]
